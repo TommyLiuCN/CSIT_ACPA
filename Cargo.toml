@@ -1,0 +1,22 @@
+[package]
+name = "csit-acpa"
+version = "7.0.0"
+edition = "2021"
+description = "CSIT_ACPA clipboard auto-typer, rewritten in Rust (SendInput + KEYEVENTF_UNICODE)"
+publish = false
+
+[dependencies]
+eframe = "0.28"
+global-hotkey = "0.5"
+arboard = "3"
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["ico"] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

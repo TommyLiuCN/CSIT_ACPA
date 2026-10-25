@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target/
+
+# Local project and tool state
+/.workbuddy/
+/.idea/
+/.vscode/
+
+# Operating-system files
+Thumbs.db
+Desktop.ini
+.DS_Store
