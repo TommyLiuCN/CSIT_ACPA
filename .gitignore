@@ -10,3 +10,26 @@
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 构建产物
+dist/
+build/
+*.spec
+build_exe.py
+
+# IDE
+.idea/
+.vscode/
+learning.py
