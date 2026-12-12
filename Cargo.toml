@@ -8,12 +8,14 @@ publish = false
 [dependencies]
 eframe = "0.28"
 global-hotkey = "0.5"
-arboard = "3"
+crossbeam-channel = "0.5"
+arboard = { version = "3", default-features = false }
 chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["ico"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

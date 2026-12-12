@@ -1,804 +1,758 @@
-//! gui.rs — CSIT_ACPA-RS GUI(egui/eframe)
-//!
-//! - 全局热键线程直接驱动输入引擎, 不依赖窗口聚焦或 GUI 重绘
-//! - 深浅两套配色, 卡片式工作台, 中文状态与可点击操作按钮
-//! - 引擎事件经 mpsc 转主线程更新界面, worker 不直接触碰 egui 状态
+//! Workbench views backed by the existing typing engine and global shortcuts.
+mod hotkeys;
+mod theme;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use eframe::egui;
-use global_hotkey::hotkey::{Code, HotKey};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use eframe::egui::{self, Color32, RichText, Stroke};
+use hotkeys::{Hotkeys, Preset};
+use theme::{Theme, GAP, OUTER, SECTION_GAP};
 
-use crate::engine::{self, EngineEvent, Notifier, StartOutcome, TypingResult, DEFAULT_SPEED};
+use crate::engine::{
+    self, EngineEvent, Notifier, StartMode, StartOutcome, TypingResult, DEFAULT_SPEED,
+};
 
+const START_DELAY: Duration = Duration::from_secs(3);
 const MAX_LOG_LINES: usize = 1000;
+const LOG_ROW_HEIGHT: f32 = 24.0;
 
-// ── 主题 ──────────────────────────────────────────────────
-
-struct Theme {
-    bg: egui::Color32,
-    card: egui::Color32,
-    card_stroke: egui::Color32,
-    deep: egui::Color32,
-    text: egui::Color32,
-    dim: egui::Color32,
-    accent: egui::Color32,
-    ok: egui::Color32,
-    warn: egui::Color32,
-    err: egui::Color32,
-    track_off: egui::Color32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Typing,
+    Settings,
 }
 
-fn theme(dark: bool) -> Theme {
-    if dark {
-        Theme {
-            bg: egui::Color32::from_rgb(0x0B, 0x0F, 0x1A),
-            card: egui::Color32::from_rgb(0x14, 0x1B, 0x2D),
-            card_stroke: egui::Color32::from_rgb(0x27, 0x32, 0x4B),
-            deep: egui::Color32::from_rgb(0x0F, 0x15, 0x24),
-            text: egui::Color32::from_rgb(0xED, 0xF2, 0xFF),
-            dim: egui::Color32::from_rgb(0x91, 0x9C, 0xB8),
-            accent: egui::Color32::from_rgb(0x8B, 0x82, 0xFF),
-            ok: egui::Color32::from_rgb(0x4B, 0xD5, 0xA4),
-            warn: egui::Color32::from_rgb(0xF7, 0xBE, 0x64),
-            err: egui::Color32::from_rgb(0xFF, 0x7D, 0x8A),
-            track_off: egui::Color32::from_rgb(0x35, 0x40, 0x59),
-        }
-    } else {
-        Theme {
-            bg: egui::Color32::from_rgb(0xF4, 0xF6, 0xFB),
-            card: egui::Color32::WHITE,
-            card_stroke: egui::Color32::from_rgb(0xE1, 0xE6, 0xF0),
-            deep: egui::Color32::from_rgb(0xF8, 0xFA, 0xFD),
-            text: egui::Color32::from_rgb(0x1B, 0x24, 0x34),
-            dim: egui::Color32::from_rgb(0x6C, 0x77, 0x90),
-            accent: egui::Color32::from_rgb(0x63, 0x5B, 0xFF),
-            ok: egui::Color32::from_rgb(0x12, 0x91, 0x6B),
-            warn: egui::Color32::from_rgb(0xA9, 0x65, 0x00),
-            err: egui::Color32::from_rgb(0xD6, 0x45, 0x50),
-            track_off: egui::Color32::from_rgb(0xCF, 0xD6, 0xE4),
-        }
-    }
-}
-
-fn blend(base: egui::Color32, overlay: egui::Color32, amount: f32) -> egui::Color32 {
-    let channel = |a: u8, b: u8| ((a as f32 * (1.0 - amount)) + b as f32 * amount) as u8;
-    egui::Color32::from_rgb(
-        channel(base.r(), overlay.r()),
-        channel(base.g(), overlay.g()),
-        channel(base.b(), overlay.b()),
-    )
-}
-
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Status {
+    #[default]
     Ready,
+    Starting(Instant),
     Typing,
     Done(TypingResult),
 }
 
+impl Status {
+    fn busy(self) -> bool {
+        matches!(self, Self::Starting(_) | Self::Typing)
+    }
+
+    fn stop_label(self) -> &'static str {
+        if matches!(self, Self::Starting(_)) {
+            "Cancel"
+        } else {
+            "Stop"
+        }
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    status: Status,
+    progress: Option<(usize, usize)>,
+}
+
+impl Session {
+    fn apply(&mut self, event: EngineEvent) -> Option<String> {
+        match event {
+            EngineEvent::Started { ready_at } => {
+                self.progress = None;
+                self.status = Status::Starting(ready_at);
+            }
+            EngineEvent::Typing => self.status = Status::Typing,
+            EngineEvent::Log(message) => return Some(message),
+            EngineEvent::Progress { done, total } => self.progress = Some((done, total)),
+            EngineEvent::Done(result) => self.status = Status::Done(result),
+        }
+        None
+    }
+
+    fn description(&self) -> (String, &'static str, Mark) {
+        let (title, description, mark) = match self.status {
+            Status::Ready => (
+                "Ready to type",
+                "Copy text to the clipboard and choose the field where it should go.",
+                Mark::Clipboard,
+            ),
+            Status::Starting(ready_at) => {
+                let remaining = ready_at.saturating_duration_since(Instant::now());
+                let seconds = remaining.as_millis().div_ceil(1000);
+                if seconds > 0 {
+                    return (
+                        format!("Starting in {seconds}s"),
+                        "Switch to the destination and focus its text field.",
+                        Mark::Clock,
+                    );
+                }
+                (
+                    "Preparing input",
+                    "Checking the clipboard and destination window.",
+                    Mark::Clock,
+                )
+            }
+            Status::Typing => (
+                "Typing in your destination",
+                "Keep the destination focused. Changing windows pauses input.",
+                Mark::Typing,
+            ),
+            Status::Done(TypingResult::Success) => (
+                "Typing complete",
+                "All character events were sent to the destination.",
+                Mark::Check,
+            ),
+            Status::Done(TypingResult::Aborted) if self.progress.is_none() => (
+                "Start canceled",
+                "Start again when your destination is ready.",
+                Mark::Pause,
+            ),
+            Status::Done(TypingResult::Aborted) => (
+                "Typing paused",
+                "Return to the same window with the same clipboard text to resume.",
+                Mark::Pause,
+            ),
+            Status::Done(TypingResult::FocusLost) => (
+                "Focus changed",
+                "Return to the original window to resume, or use Start over for another window.",
+                Mark::Pause,
+            ),
+            Status::Done(TypingResult::EmptyClipboard) => (
+                "Clipboard is empty",
+                "Copy text from an application and try again.",
+                Mark::Warning,
+            ),
+            Status::Done(TypingResult::NoTarget) => (
+                "Choose a destination",
+                "Focus a text field in another application before starting.",
+                Mark::Warning,
+            ),
+            Status::Done(TypingResult::PartialInput) => (
+                "Check the destination",
+                "Clear this run's output or choose a fresh field before starting over.",
+                Mark::Error,
+            ),
+            Status::Done(TypingResult::Error) => (
+                "Input stopped",
+                "Open Activity for details before trying again.",
+                Mark::Error,
+            ),
+        };
+        (title.into(), description, mark)
+    }
+}
+
 struct LogLine {
     time: String,
-    msg: String,
+    message: String,
 }
 
 pub struct App {
-    ctx: egui::Context,
-    status: Status,
+    page: Page,
+    session: Session,
     speed: f32,
     shared_speed: Arc<AtomicU32>,
     topmost: bool,
-    dark_mode: bool,
-    applied_topmost: bool,
+    dark: bool,
+    motion: f32,
+    apply_window_level: bool,
     logs: VecDeque<LogLine>,
-    progress: Option<(usize, usize)>,
     engine_tx: Sender<EngineEvent>,
     engine_rx: Receiver<EngineEvent>,
-    /// 必须保持存活: drop 即注销全局热键; None = 初始化失败(仍可使用界面按钮)
-    _hotkey_manager: Option<GlobalHotKeyManager>,
+    preset: Preset,
+    hotkeys: Hotkeys,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        install_fonts(&ctx);
-
+    fn with_motion(motion: f32) -> Self {
         let (engine_tx, engine_rx) = channel();
-        let shared_speed = Arc::new(AtomicU32::new(DEFAULT_SPEED.to_bits()));
-        let mut welcome = vec![
-            "Clipboard typing engine ready — Unicode, Chinese, English, and Emoji".to_string(),
-            "Copy text and focus the target field, then press F8 to start; F9 stops and keeps the breakpoint".to_string(),
-            "Global hotkeys remain active when the window is in the background or not on top".to_string(),
-        ];
-
-        // 全局热键基于 RegisterHotKey, 无需管理员权限。初始化失败时降级为按钮模式。
-        let hotkey_manager = match GlobalHotKeyManager::new() {
-            Ok(mgr) => Some(mgr),
-            Err(e) => {
-                welcome.push(format!(
-                    "[ERROR] Failed to initialize global hotkeys: {e}. Use the UI buttons instead."
-                ));
-                None
-            }
-        };
-        if let Some(ref hotkey_manager) = hotkey_manager {
-            let hk_start = HotKey::new(None, Code::F8);
-            let hk_abort = HotKey::new(None, Code::F9);
-            if let Err(e) = hotkey_manager.register(hk_start) {
-                welcome.push(format!("[WARNING] Failed to register F8: {e}"));
-            }
-            if let Err(e) = hotkey_manager.register(hk_abort) {
-                welcome.push(format!("[WARNING] Failed to register F9: {e}"));
-            }
-
-            // 关键: 在这里直接启动/中止引擎, 不把实际操作推迟到 egui update。
-            // 后台、失焦、被遮挡或取消置顶时, 即使 UI 暂时不重绘, F8/F9 仍然有效。
-            let hotkey_engine_tx = engine_tx.clone();
-            let hotkey_speed = Arc::clone(&shared_speed);
-            let repaint_ctx = ctx.clone();
-            thread::spawn(move || {
-                let receiver = GlobalHotKeyEvent::receiver();
-                while let Ok(ev) = receiver.recv() {
-                    #[cfg(debug_assertions)]
-                    {
-                        let _ = hotkey_engine_tx.send(EngineEvent::Log(format!(
-                            "[Hotkey event] id={} state={:?}",
-                            ev.id, ev.state
-                        )));
-                        repaint_ctx.request_repaint();
-                    }
-                    if ev.state != HotKeyState::Pressed {
-                        continue;
-                    }
-                    if ev.id == hk_start.id() {
-                        let speed = f32::from_bits(hotkey_speed.load(Ordering::Relaxed));
-                        start_engine(speed, &hotkey_engine_tx, &repaint_ctx);
-                    } else if ev.id == hk_abort.id() {
-                        engine::abort_typing();
-                        repaint_ctx.request_repaint();
-                    }
-                }
-            });
-        }
-
-        let app = Self {
-            ctx,
-            status: Status::Ready,
+        Self {
+            page: Page::Typing,
+            session: Session::default(),
             speed: DEFAULT_SPEED,
-            shared_speed,
+            shared_speed: Arc::new(AtomicU32::new(DEFAULT_SPEED.to_bits())),
             topmost: true,
-            dark_mode: false,
-            applied_topmost: false,
-            progress: None,
-            logs: welcome
-                .into_iter()
-                .map(|msg| LogLine {
-                    time: chrono::Local::now().format("%H:%M:%S").to_string(),
-                    msg,
-                })
-                .collect(),
+            dark: false,
+            motion,
+            apply_window_level: true,
+            logs: VecDeque::new(),
             engine_tx,
             engine_rx,
-            _hotkey_manager: hotkey_manager,
-        };
-        app.apply_theme();
+            preset: Preset::F8F9,
+            hotkeys: Hotkeys::default(),
+        }
+    }
+    pub fn new(cc: &eframe::CreationContext) -> Self {
+        let ctx = &cc.egui_ctx;
+        let mut app = Self::with_motion(theme::motion_duration());
+        theme::install_fonts(ctx);
+        Theme::new(app.dark).apply(ctx, app.dark, app.motion);
+        app.hotkeys = Hotkeys::bind(
+            app.preset,
+            Arc::clone(&app.shared_speed),
+            &app.engine_tx,
+            ctx,
+        );
+        app.push_log("Clipboard typing is ready.".into());
         app
     }
 
-    fn on_start(&self) {
-        start_engine(self.speed, &self.engine_tx, &self.ctx);
-    }
-
-    fn push_log(&mut self, msg: String) {
-        let time = chrono::Local::now().format("%H:%M:%S").to_string();
-        self.logs.push_back(LogLine { time, msg });
-        while self.logs.len() > MAX_LOG_LINES {
+    fn push_log(&mut self, message: String) {
+        if self.logs.len() == MAX_LOG_LINES {
             self.logs.pop_front();
         }
-    }
-
-    fn status_display(&self, th: &Theme) -> (&'static str, egui::Color32, &'static str) {
-        match self.status {
-            Status::Ready => (
-                "Ready",
-                th.ok,
-                "Copy text, focus the target field, and press F8 to type",
-            ),
-            Status::Typing => (
-                "Typing",
-                th.accent,
-                "Content is being sent to the focused window; press F9 to stop",
-            ),
-            Status::Done(TypingResult::Success) => (
-                "Completed",
-                th.ok,
-                "All characters were typed. Copy new content to start again",
-            ),
-            Status::Done(TypingResult::EmptyClipboard) => {
-                ("Empty clipboard", th.warn, "Copy text first, then press F8")
-            }
-            Status::Done(TypingResult::Aborted) => (
-                "Stopped",
-                th.err,
-                "Breakpoint saved. Press F8 to resume while the clipboard is unchanged",
-            ),
-            Status::Done(TypingResult::Error) => (
-                "Error",
-                th.err,
-                "Some characters could not be typed. Check the log for details",
-            ),
-        }
-    }
-
-    fn apply_theme(&self) {
-        let th = theme(self.dark_mode);
-        let mut visuals = if self.dark_mode {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        visuals.panel_fill = th.bg;
-        visuals.window_fill = th.bg;
-        visuals.extreme_bg_color = th.deep;
-        visuals.selection.bg_fill = blend(th.card, th.accent, 0.28);
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, th.accent);
-        visuals.widgets.inactive.bg_fill = th.card;
-        visuals.widgets.inactive.weak_bg_fill = th.card;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, th.card_stroke);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, th.text);
-        visuals.widgets.inactive.rounding = egui::Rounding::same(9.0);
-        visuals.widgets.hovered.bg_fill = blend(th.card, th.accent, 0.10);
-        visuals.widgets.hovered.weak_bg_fill = blend(th.card, th.accent, 0.10);
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, th.accent);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, th.accent);
-        visuals.widgets.hovered.rounding = egui::Rounding::same(9.0);
-        visuals.widgets.active.rounding = egui::Rounding::same(9.0);
-        self.ctx.set_visuals(visuals);
-        self.ctx.style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            style.spacing.button_padding = egui::vec2(14.0, 7.0);
-            style
-                .text_styles
-                .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
-            style
-                .text_styles
-                .insert(egui::TextStyle::Button, egui::FontId::proportional(13.5));
-            style
-                .text_styles
-                .insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
-            style
-                .text_styles
-                .insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
-            style
-                .text_styles
-                .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.0));
+        self.logs.push_back(LogLine {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            message,
         });
     }
 
-    // ── 界面 ────────────────────────────────────────────────
+    fn header(&mut self, ui: &mut egui::Ui, colors: Theme) {
+        let compact = ui.available_width() < 430.0;
+        ui.horizontal(|ui| {
+            let (logo, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+            ui.painter().rect_filled(logo, 10.0, colors.accent_tint);
+            draw_mark(ui.painter(), logo, Mark::Clipboard, colors.accent, 1.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                theme::title(ui, "CSIT ACPA");
+                theme::caption(ui, colors, "Clipboard auto-typer");
+            });
+            if !compact {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // The right-to-left container aligns the entire group. Within it,
+                    // keep the visual order and keyboard tab order the same.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(172.0, theme::CONTROL_HEIGHT),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| self.navigation(ui, colors),
+                    );
+                });
+            }
+        });
+        if compact {
+            self.navigation(ui, colors);
+        }
+    }
+
+    fn navigation(&mut self, ui: &mut egui::Ui, colors: Theme) {
+        ui.horizontal(|ui| {
+            for (page, label) in [(Page::Typing, "Typing"), (Page::Settings, "Settings")] {
+                if theme::tab(ui, colors, label, self.page == page).clicked() {
+                    self.page = page;
+                }
+            }
+        });
+    }
 
     fn draw(&mut self, ctx: &egui::Context) {
-        let th = theme(self.dark_mode);
+        let colors = Theme::new(self.dark);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(th.bg)
-                    .inner_margin(egui::Margin::symmetric(24.0, 20.0)),
+                    .fill(colors.canvas)
+                    .inner_margin(egui::Margin::same(OUTER)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 12.0;
-                self.draw_header(ui, &th);
-                self.draw_status_card(ui, &th);
-                self.draw_controls(ui, &th);
-                ui.columns(2, |columns| {
-                    self.draw_speed_card(&mut columns[0], &th);
-                    self.draw_preferences_card(&mut columns[1], &th);
-                });
-                self.draw_log_card(ui, &th);
-                self.draw_footer(ui, &th);
+                self.header(ui, colors);
+                ui.add_space(GAP);
+                ui.separator();
+                // Each page remembers its own scroll position. The top-level navigation stays visible.
+                egui::ScrollArea::vertical()
+                    .id_source(("page", self.page as u8))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = SECTION_GAP;
+                        ui.add_space(GAP);
+                        match self.page {
+                            Page::Typing => self.typing_page(ui, colors),
+                            Page::Settings => self.settings_page(ui, colors),
+                        }
+                    });
             });
     }
 
-    fn draw_header(&mut self, ui: &mut egui::Ui, th: &Theme) {
+    fn typing_page(&mut self, ui: &mut egui::Ui, colors: Theme) {
+        let (title, detail, mark) = self.session.description();
+        let completed = self.session.status == Status::Done(TypingResult::Success);
+        let completion = ui.ctx().animate_bool_with_time(
+            ui.make_persistent_id("completion"),
+            completed,
+            self.motion,
+        );
+        theme::panel(ui, colors, |ui| {
+            ui.spacing_mut().item_spacing.y = GAP;
+            ui.horizontal_top(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                let (ink, background) = match mark {
+                    Mark::Error => (colors.danger, colors.danger_tint),
+                    Mark::Warning => (colors.warning, colors.warning_tint),
+                    _ => (colors.accent, colors.accent_tint),
+                };
+                ui.painter().rect_filled(rect, 12.0, background);
+                draw_mark(ui.painter(), rect, mark, ink, completion);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.heading(title);
+                    ui.label(RichText::new(detail).color(colors.muted));
+                });
+            });
+            if let Some((done, total)) = self.session.progress {
+                self.progress(ui, colors, done, total);
+            }
+            ui.add_space(3.0);
+            self.session_actions(ui, colors);
+        });
+        self.quick_keys(ui, colors);
+        self.activity(ui, colors);
+    }
+
+    fn progress(&self, ui: &mut egui::Ui, colors: Theme, done: usize, total: usize) {
+        let fraction = if total == 0 {
+            0.0
+        } else {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        };
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let (icon_rect, _) =
-                ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-            ui.painter().rect_filled(icon_rect, 12.0, th.accent);
-            ui.painter().text(
-                icon_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "A",
-                egui::FontId::proportional(21.0),
-                egui::Color32::WHITE,
+            ui.label(
+                RichText::new(format!("{done} / {total} characters sent")).color(colors.muted),
             );
-            ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    egui::RichText::new("CSIT ACPA")
-                        .size(20.0)
+                    RichText::new(format!("{:.0}%", fraction * 100.0))
                         .strong()
-                        .color(th.text),
-                );
-                ui.label(
-                    egui::RichText::new("Clipboard Auto-Typer")
-                        .size(11.5)
-                        .color(th.dim),
+                        .color(colors.accent),
                 );
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if self.dark_mode {
-                    "Light theme"
-                } else {
-                    "Dark theme"
-                };
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new(label).color(th.text))
-                            .fill(th.card)
-                            .stroke(egui::Stroke::new(1.0_f32, th.card_stroke))
-                            .rounding(egui::Rounding::same(9.0))
-                            .min_size(egui::vec2(88.0, 32.0)),
-                    )
-                    .clicked()
-                {
-                    self.dark_mode = !self.dark_mode;
-                    self.apply_theme();
+        });
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .desired_height(8.0)
+                .rounding(4.0)
+                .fill(colors.accent),
+        );
+    }
+
+    fn session_actions(&self, ui: &mut egui::Ui, colors: Theme) {
+        let busy = self.session.status.busy();
+        ui.horizontal_wrapped(|ui| {
+            if theme::action(ui, colors, "Start / resume", !busy, !busy)
+                .on_hover_text("Begins after a 3-second countdown.")
+                .clicked()
+            {
+                self.start(StartMode::Resume, ui.ctx());
+            }
+            if theme::action(ui, colors, "Start over", false, !busy)
+                .on_hover_text("Starts from the first character after a 3-second countdown.")
+                .clicked()
+            {
+                self.start(StartMode::Restart, ui.ctx());
+            }
+            self.stop_action(ui, colors);
+        });
+        if !busy {
+            theme::caption(
+                ui,
+                colors,
+                "After starting here, you have 3 seconds to switch to the destination.",
+            );
+        }
+    }
+
+    fn start(&self, mode: StartMode, ctx: &egui::Context) {
+        start_engine(self.speed, mode, START_DELAY, &self.engine_tx, ctx);
+    }
+
+    fn stop_action(&self, ui: &mut egui::Ui, colors: Theme) {
+        let busy = self.session.status.busy();
+        if theme::action(ui, colors, self.session.status.stop_label(), busy, busy).clicked() {
+            engine::abort_typing();
+        }
+    }
+
+    fn quick_keys(&self, ui: &mut egui::Ui, colors: Theme) {
+        let (start, stop) = self.preset.names();
+        theme::panel(ui, colors, |ui| {
+            let wide = ui.available_width() >= 520.0;
+            let keys = |ui: &mut egui::Ui| {
+                ui.horizontal(|ui| {
+                    theme::key(ui, colors, start, self.hotkeys.start_available);
+                    ui.label(if self.hotkeys.start_available {
+                        "Start / resume now"
+                    } else {
+                        "Start shortcut unavailable"
+                    });
+                });
+                ui.horizontal(|ui| {
+                    theme::key(ui, colors, stop, self.hotkeys.stop_available);
+                    ui.label(if self.hotkeys.stop_available {
+                        "Stop"
+                    } else {
+                        "Stop shortcut unavailable"
+                    });
+                });
+            };
+            let speed = format!("{:.0} ms per character", self.speed * 1000.0);
+            if wide {
+                ui.horizontal(|ui| {
+                    keys(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::caption(ui, colors, speed);
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(keys);
+                theme::caption(ui, colors, speed);
+            }
+        });
+    }
+
+    fn activity(&mut self, ui: &mut egui::Ui, colors: Theme) {
+        theme::panel(ui, colors, |ui| {
+            ui.spacing_mut().item_spacing.y = GAP;
+            let log = egui::CollapsingHeader::new(
+                RichText::new("Activity")
+                    .size(theme::SECTION_TITLE)
+                    .strong(),
+            )
+            .default_open(true)
+            .id_source("activity")
+            .show_unindented(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let count = match self.logs.len() {
+                        0 => "No activity yet".into(),
+                        1 => "1 entry".into(),
+                        count => format!("{count} entries"),
+                    };
+                    theme::caption(ui, colors, count);
+                    if !self.logs.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::action(ui, colors, "Clear log", false, true).clicked() {
+                                self.logs.clear();
+                            }
+                        });
+                    }
+                });
+                if !self.logs.is_empty() {
+                    ui.separator();
+                    // Keep the log body bounded in its own coordinate system. A scroll
+                    // offset in the workbench must never increase the log's height.
+                    let rows_height = ui.available_height().clamp(50.0, 148.0);
+                    egui::ScrollArea::vertical()
+                        .id_source("activity-log")
+                        .max_height(rows_height)
+                        .min_scrolled_height(0.0)
+                        .auto_shrink([false, true])
+                        .stick_to_bottom(true)
+                        .show_rows(ui, LOG_ROW_HEIGHT, self.logs.len(), |ui, range| {
+                            for index in range {
+                                let line = &self.logs[index];
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), LOG_ROW_HEIGHT),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&line.time)
+                                                .monospace()
+                                                .color(colors.muted),
+                                        );
+                                        ui.add(egui::Label::new(&line.message).truncate())
+                                            .on_hover_text(&line.message);
+                                    },
+                                );
+                            }
+                        });
                 }
             });
+            theme::focus_outline(ui, colors, &log.header_response);
         });
     }
 
-    fn draw_status_card(&mut self, ui: &mut egui::Ui, th: &Theme) {
-        let (text, color, sub) = self.status_display(th);
-        let pulse = if self.status == Status::Typing {
-            let time = ui.input(|input| input.time) as f32;
-            0.78 + 0.22 * (time * 3.2).sin()
-        } else {
-            1.0
-        };
-        let (done, total) = self.progress.unwrap_or((0, 0));
-        let fraction = if total > 0 {
-            done as f32 / total as f32
-        } else {
-            0.0
-        };
-
-        egui::Frame::default()
-            .fill(th.card)
-            .stroke(egui::Stroke::new(1.0_f32, th.card_stroke))
-            .rounding(egui::Rounding::same(16.0))
-            .inner_margin(egui::Margin::symmetric(18.0, 15.0))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("STATUS")
-                            .size(11.5)
-                            .strong()
-                            .color(th.dim),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill(
-                            ui,
-                            if self.topmost {
-                                "Always on top"
-                            } else {
-                                "Background hotkeys"
-                            },
-                            th.accent,
-                            blend(th.card, th.accent, 0.12),
-                        );
-                    });
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("●  {text}"))
-                            .size(25.0)
-                            .strong()
-                            .color(color.gamma_multiply(pulse)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:.0}%", fraction * 100.0))
-                                .size(24.0)
-                                .strong()
-                                .color(th.text),
-                        );
-                    });
-                });
-                ui.label(egui::RichText::new(sub).size(12.5).color(th.dim));
-                ui.add_space(8.0);
-                let width = ui.available_width();
-                ui.add_sized(
-                    egui::vec2(width, 8.0),
-                    egui::ProgressBar::new(fraction)
-                        .fill(th.accent)
-                        .rounding(egui::Rounding::same(4.0)),
-                );
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    let progress_text = if self.progress.is_some() {
-                        format!("Typed {done} / {total} characters")
-                    } else {
-                        "Unicode character input · resumable breakpoint".to_string()
-                    };
-                    ui.label(egui::RichText::new(progress_text).size(11.5).color(th.dim));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:.2}s per character", self.speed))
-                                .size(11.5)
-                                .color(th.dim),
-                        );
-                    });
+    fn settings_page(&mut self, ui: &mut egui::Ui, colors: Theme) {
+        ui.heading("Settings");
+        if self.session.status.busy() {
+            theme::panel(ui, colors, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(self.session.description().0);
+                    self.stop_action(ui, colors);
                 });
             });
+        }
+        self.interval(ui, colors);
+        self.shortcuts(ui, colors);
+        self.appearance(ui, colors);
     }
 
-    fn draw_controls(&mut self, ui: &mut egui::Ui, th: &Theme) {
-        let typing = self.status == Status::Typing;
-        let gap = 10.0;
-        let width = (ui.available_width() - gap) / 2.0;
-        ui.horizontal(|ui| {
-            let start = ui.add_enabled(
-                !typing,
-                egui::Button::new(
-                    egui::RichText::new("Start / Resume    F8")
-                        .size(14.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(th.accent)
-                .stroke(egui::Stroke::NONE)
-                .rounding(egui::Rounding::same(10.0))
-                .min_size(egui::vec2(width, 42.0)),
+    fn interval(&mut self, ui: &mut egui::Ui, colors: Theme) {
+        theme::panel(ui, colors, |ui| {
+            ui.spacing_mut().item_spacing.y = GAP;
+            let heading = ui
+                .horizontal(|ui| {
+                    let heading = theme::title(ui, "Typing speed");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.0} ms", self.speed * 1000.0))
+                                .monospace()
+                                .color(colors.accent),
+                        );
+                    });
+                    heading
+                })
+                .inner;
+            theme::caption(
+                ui,
+                colors,
+                "Set the delay between characters for your next run.",
             );
-            if start.clicked() {
-                self.on_start();
-            }
-            ui.add_space(gap - 8.0);
-            let stop = ui.add_enabled(
-                typing,
-                egui::Button::new(
-                    egui::RichText::new("Stop Typing    F9")
-                        .size(14.0)
-                        .strong()
-                        .color(th.err),
-                )
-                .fill(blend(th.card, th.err, 0.10))
-                .stroke(egui::Stroke::new(1.0_f32, blend(th.card, th.err, 0.35)))
-                .rounding(egui::Rounding::same(10.0))
-                .min_size(egui::vec2(width, 42.0)),
-            );
-            if stop.clicked() {
-                engine::abort_typing();
-            }
-        });
-    }
-
-    fn draw_speed_card(&mut self, ui: &mut egui::Ui, th: &Theme) {
-        card(ui, th, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Typing speed")
-                        .size(13.5)
-                        .strong()
-                        .color(th.text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    pill(
-                        ui,
-                        &format!("{:.2}s", self.speed),
-                        th.accent,
-                        blend(th.card, th.accent, 0.12),
-                    );
-                });
-            });
-            ui.add_space(8.0);
-            ui.style_mut().spacing.slider_width = ui.available_width();
-            let response = ui.add(
-                egui::Slider::new(&mut self.speed, 0.01..=0.3)
-                    .step_by(0.01)
-                    .show_value(false)
-                    .trailing_fill(true),
-            );
-            if response.changed() {
+            ui.spacing_mut().slider_width = ui.available_width();
+            let slider = egui::Slider::new(&mut self.speed, 0.01..=0.30)
+                .step_by(0.01)
+                .show_value(false)
+                .trailing_fill(true);
+            let changed = ui
+                .scope(|ui| {
+                    let visuals = ui.visuals_mut();
+                    visuals.widgets.inactive.bg_fill = colors.track;
+                    visuals.widgets.inactive.fg_stroke.color = colors.accent;
+                    visuals.selection.bg_fill = colors.accent;
+                    let response = ui
+                        .add_enabled(!self.session.status.busy(), slider)
+                        .labelled_by(heading.id)
+                        .on_hover_text("Use the arrow keys to adjust the interval when focused.");
+                    theme::focus_outline(ui, colors, &response);
+                    response.changed()
+                })
+                .inner;
+            if changed {
                 self.shared_speed
                     .store(self.speed.to_bits(), Ordering::Relaxed);
             }
-            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Faster").size(11.0).color(th.dim));
+                theme::caption(ui, colors, "10 ms · Faster");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("Slower").size(11.0).color(th.dim));
+                    theme::caption(ui, colors, "Slower · 300 ms");
                 });
             });
         });
     }
 
-    fn draw_preferences_card(&mut self, ui: &mut egui::Ui, th: &Theme) {
-        card(ui, th, |ui| {
-            ui.label(
-                egui::RichText::new("Window & appearance")
-                    .size(13.5)
-                    .strong()
-                    .color(th.text),
+    fn shortcuts(&mut self, ui: &mut egui::Ui, colors: Theme) {
+        let mut next = self.preset;
+        let mut retry = false;
+        theme::panel(ui, colors, |ui| {
+            ui.spacing_mut().item_spacing.y = GAP;
+            theme::title(ui, "Keyboard shortcuts");
+            theme::caption(
+                ui,
+                colors,
+                "Global keys work while your destination window is focused.",
             );
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                if toggle_row(ui, &mut self.topmost, "Always on top", th).changed() {
-                    self.apply_topmost();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new("Background input still works")
-                            .size(10.5)
-                            .color(th.dim),
-                    );
+            ui.add_enabled_ui(!self.session.status.busy(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label("Start / stop keys");
+                    let (start, stop) = self.preset.names();
+                    let combo = egui::ComboBox::from_id_source("shortcut-pair")
+                        .width(116.0)
+                        .selected_text(format!("{start} / {stop}"))
+                        .show_ui(ui, |ui| {
+                            for preset in Preset::ALL {
+                                let (start, stop) = preset.names();
+                                ui.selectable_value(&mut next, preset, format!("{start} / {stop}"));
+                            }
+                        });
+                    let response = combo.response.labelled_by(label.id);
+                    theme::focus_outline(ui, colors, &response);
+                    if !self.hotkeys.start_available
+                        && theme::action(ui, colors, "Retry", false, true).clicked()
+                    {
+                        retry = true;
+                    }
                 });
             });
-            ui.add_space(3.0);
-            if toggle_row(ui, &mut self.dark_mode, "Dark theme", th).changed() {
-                self.apply_theme();
+            let (start, stop) = self.preset.names();
+            let (text, color) = match (self.hotkeys.start_available, self.hotkeys.stop_available) {
+                (true, true) => (format!("{start} and {stop} are registered."), colors.muted),
+                (false, true) => (
+                    format!("{start} is unavailable. {stop} still stops input."),
+                    colors.warning,
+                ),
+                (_, false) => (
+                    format!(
+                        "{stop} is unavailable. Use the session buttons or choose another pair."
+                    ),
+                    colors.warning,
+                ),
+            };
+            ui.label(RichText::new(text).size(theme::SMALL).color(color));
+        });
+        if next != self.preset || retry {
+            // Releasing the OS registrations first makes retry safe for the existing preset.
+            self.hotkeys = Hotkeys::default();
+            self.preset = next;
+            self.hotkeys = Hotkeys::bind(
+                next,
+                Arc::clone(&self.shared_speed),
+                &self.engine_tx,
+                ui.ctx(),
+            );
+            if self.hotkeys.start_available {
+                let (start, stop) = next.names();
+                self.push_log(format!("Global shortcuts ready ({start} / {stop})."));
             }
-        });
+        }
     }
 
-    fn draw_log_card(&mut self, ui: &mut egui::Ui, th: &Theme) {
-        egui::Frame::default()
-            .fill(th.deep)
-            .stroke(egui::Stroke::new(1.0_f32, th.card_stroke))
-            .rounding(egui::Rounding::same(14.0))
-            .inner_margin(egui::Margin::symmetric(14.0, 11.0))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                // 给底部版本行和行间距留足空间, 避免窗口较小时页脚被挤出可视区。
-                let log_height = (ui.available_height() - 40.0).max(70.0);
-                ui.set_min_height(log_height);
-                ui.set_max_height(log_height);
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Activity log")
-                            .size(12.0)
-                            .strong()
-                            .color(th.text),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("{} entries", self.logs.len()))
-                            .size(10.5)
-                            .color(th.dim),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Clear").size(11.5).color(th.dim),
-                                )
-                                .fill(th.card)
-                                .stroke(egui::Stroke::new(1.0_f32, th.card_stroke))
-                                .rounding(egui::Rounding::same(7.0))
-                                .min_size(egui::vec2(52.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            self.logs.clear();
-                        }
-                    });
-                });
-                ui.add_space(5.0);
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        if self.logs.is_empty() {
-                            ui.label(
-                                egui::RichText::new("No log entries")
-                                    .size(12.0)
-                                    .color(th.dim),
-                            );
-                        }
-                        for line in &self.logs {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(
-                                    egui::RichText::new(&line.time)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(th.dim),
-                                );
-                                ui.label(
-                                    egui::RichText::new(&line.msg)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(th.text),
-                                );
-                            });
-                        }
-                    });
+    fn appearance(&mut self, ui: &mut egui::Ui, colors: Theme) {
+        theme::panel(ui, colors, |ui| {
+            ui.spacing_mut().item_spacing.y = GAP;
+            theme::title(ui, "Appearance");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Color theme");
+                for (dark, name) in [(false, "Light"), (true, "Dark")] {
+                    if theme::tab(ui, colors, name, self.dark == dark).clicked() {
+                        self.dark = dark;
+                        Theme::new(dark).apply(ui.ctx(), dark, self.motion);
+                    }
+                }
             });
-    }
-
-    fn draw_footer(&self, ui: &mut egui::Ui, th: &Theme) {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("CSIT_ACPA-RS  v7.0")
-                    .size(10.5)
-                    .color(th.dim),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new("SendInput  ·  Unicode Engine")
-                        .size(10.5)
-                        .color(th.dim),
-                );
-            });
+            ui.separator();
+            let topmost = ui.checkbox(&mut self.topmost, "Always on top");
+            theme::focus_outline(ui, colors, &topmost);
+            self.apply_window_level |= topmost.changed();
         });
-    }
-
-    fn apply_topmost(&self) {
-        self.ctx
-            .send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.topmost {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            }));
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.applied_topmost {
-            self.applied_topmost = true;
-            self.apply_topmost();
-        }
-
-        // 这里只更新显示; 热键的实际执行已经在监听线程完成。
         while let Ok(event) = self.engine_rx.try_recv() {
-            match event {
-                EngineEvent::Started => self.status = Status::Typing,
-                EngineEvent::Log(msg) => self.push_log(msg),
-                EngineEvent::Progress { done, total } => self.progress = Some((done, total)),
-                EngineEvent::Done(result) => self.status = Status::Done(result),
+            if let Some(message) = self.session.apply(event) {
+                self.push_log(message);
             }
         }
-
         self.draw(ctx);
-        if self.status == Status::Typing {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        if self.apply_window_level {
+            self.apply_window_level = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.topmost {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }));
+        }
+        if matches!(self.session.status, Status::Starting(_)) {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 }
 
-// ── 启动与自绘组件 ────────────────────────────────────────
+impl Drop for App {
+    fn drop(&mut self) {
+        // Stop dispatch before cancellation so a queued shortcut cannot start a final session.
+        self.hotkeys = Hotkeys::default();
+        engine::abort_typing();
+    }
+}
 
-/// 热键线程和界面按钮共用的启动入口。重复触发只记录日志, 不覆盖进行中的状态。
-fn start_engine(speed: f32, tx: &Sender<EngineEvent>, ctx: &egui::Context) {
+fn start_engine(
+    speed: f32,
+    mode: StartMode,
+    delay: Duration,
+    tx: &Sender<EngineEvent>,
+    ctx: &egui::Context,
+) {
     let notifier = Notifier::new(tx.clone(), {
         let ctx = ctx.clone();
         Arc::new(move || ctx.request_repaint())
     });
-    if engine::start_typing(speed, notifier) == StartOutcome::Busy {
-        let _ = tx.send(EngineEvent::Log(
-            "Already typing; duplicate start ignored".to_string(),
-        ));
+    if engine::start_typing(speed, mode, delay, notifier) == StartOutcome::Busy {
+        let _ = tx.send(EngineEvent::Log("A session is already active.".into()));
         ctx.request_repaint();
     }
 }
 
-fn card(ui: &mut egui::Ui, th: &Theme, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::default()
-        .fill(th.card)
-        .stroke(egui::Stroke::new(1.0_f32, th.card_stroke))
-        .rounding(egui::Rounding::same(14.0))
-        .inner_margin(egui::Margin::symmetric(14.0, 12.0))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add(ui);
-        });
+#[derive(Clone, Copy)]
+enum Mark {
+    Clipboard,
+    Clock,
+    Typing,
+    Check,
+    Pause,
+    Warning,
+    Error,
 }
 
-fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32, fill: egui::Color32) {
-    egui::Frame::default()
-        .fill(fill)
-        .rounding(egui::Rounding::same(7.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(10.5).strong().color(color));
-        });
-}
-
-fn toggle_row(ui: &mut egui::Ui, on: &mut bool, label: &str, th: &Theme) -> egui::Response {
-    let font = egui::FontId::proportional(12.5);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, th.text);
-    let switch_width = 36.0;
-    let switch_height = 19.0;
-    let gap = 9.0;
-    let size = egui::vec2(switch_width + gap + galley.size().x, 23.0);
-    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-
-    let switch_rect = egui::Rect::from_min_size(
-        rect.left_top() + egui::vec2(0.0, (rect.height() - switch_height) / 2.0),
-        egui::vec2(switch_width, switch_height),
-    );
-    let animation =
-        ui.ctx()
-            .animate_value_with_time(response.id, if *on { 1.0 } else { 0.0 }, 0.12);
-    let track = if *on { th.accent } else { th.track_off };
-    let painter = ui.painter();
-    painter.rect_filled(switch_rect, 9.5, track);
-
-    let radius = 6.5;
-    let center_x =
-        switch_rect.left() + 3.0 + animation * (switch_width - 6.0 - 2.0 * radius) + radius;
-    painter.circle_filled(
-        egui::pos2(center_x, switch_rect.center().y),
-        radius,
-        egui::Color32::from_rgb(0xF8, 0xFA, 0xFF),
-    );
-    painter.galley(
-        egui::pos2(
-            rect.left() + switch_width + gap,
-            rect.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        th.text,
-    );
-    response
-}
-
-/// Segoe UI 提供 Windows 原生观感, 系统中文字体作为中英文 fallback。
-fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let fonts_dir = std::path::Path::new("C:\\Windows\\Fonts");
-
-    if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
-        fonts
-            .font_data
-            .insert("ui_segoe".to_owned(), egui::FontData::from_owned(bytes));
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .insert(0, "ui_segoe".to_owned());
-    }
-
-    const CJK: &[&str] = &[
-        "msyh.ttc",
-        "msyh.ttf",
-        "simhei.ttf",
-        "simsun.ttc",
-        "deng.ttf",
-    ];
-    for name in CJK {
-        if let Ok(bytes) = std::fs::read(fonts_dir.join(name)) {
-            fonts
-                .font_data
-                .insert("cjk_fallback".to_owned(), egui::FontData::from_owned(bytes));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("cjk_fallback".to_owned());
+fn draw_mark(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    mark: Mark,
+    color: Color32,
+    completion: f32,
+) {
+    let center = rect.center();
+    let point = |x, y| center + egui::vec2(x, y);
+    let stroke = Stroke::new(1.8_f32, color);
+    let line = |x1, y1, x2, y2| painter.line_segment([point(x1, y1), point(x2, y2)], stroke);
+    match mark {
+        Mark::Clipboard => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(point(-7.0, -8.0), point(7.0, 10.0)),
+                2.0,
+                stroke,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_min_max(point(-3.0, -10.0), point(3.0, -6.0)),
+                1.4,
+                stroke,
+            );
+            line(-3.0, -1.0, 3.0, -1.0);
+            line(-3.0, 3.5, 3.0, 3.5);
+        }
+        Mark::Clock => {
+            painter.circle_stroke(center, 10.0, stroke);
+            line(0.0, -5.0, 0.0, 0.0);
+            line(0.0, 0.0, 4.0, 2.0);
+        }
+        Mark::Typing => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(point(-11.0, -7.0), point(11.0, 7.0)),
+                3.0,
+                stroke,
+            );
+            for x in [-6.0, -2.0, 2.0, 6.0] {
+                painter.circle_filled(point(x, -2.0), 0.95, color);
             }
-            break;
+            line(-4.0, 3.0, 4.0, 3.0);
+        }
+        Mark::Check => {
+            let a = point(-7.0, 0.0);
+            let b = point(-2.0, 5.0);
+            let c = point(8.0, -5.0);
+            let first = (completion * 2.0).min(1.0);
+            let second = (completion * 2.0 - 1.0).max(0.0);
+            painter.line_segment([a, a.lerp(b, first)], stroke);
+            painter.line_segment([b, b.lerp(c, second)], stroke);
+            painter.circle_stroke(
+                center,
+                13.0,
+                Stroke::new(1.2_f32, color.gamma_multiply(0.42)),
+            );
+        }
+        Mark::Pause => {
+            painter.circle_stroke(center, 10.0, stroke);
+            line(-3.0, -4.0, -3.0, 4.0);
+            line(3.0, -4.0, 3.0, 4.0);
+        }
+        Mark::Warning | Mark::Error => {
+            painter.circle_stroke(center, 10.0, stroke);
+            line(0.0, -5.0, 0.0, 1.0);
+            painter.circle_filled(point(0.0, 5.0), 1.1, color);
         }
     }
-    ctx.set_fonts(fonts);
 }
+
+#[cfg(test)]
+mod tests;

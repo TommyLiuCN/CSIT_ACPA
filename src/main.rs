@@ -1,9 +1,7 @@
 //! CSIT_ACPA-RS — 剪贴板自动打字工具(Rust 重构版)
 //!
-//! F8 = 把剪贴板内容逐字符"打"进当前焦点输入框(中止后剪贴板未变可从断点继续)
-//! F9 = 中止输入(保留断点)
-//! 原理与 Python 版一致: SendInput + KEYEVENTF_UNICODE 直接注入 Unicode,
-//! 不经过键盘布局/IME/剪贴板, 天然免疫 onpaste 拦截。
+//! 默认用 F8 向前台窗口逐字符输入剪贴板文本，用 F9 停止。
+//! 续打时同时校验文本和目标窗口。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -28,8 +26,8 @@ fn load_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("CSIT_ACPA-RS V7 - by 楼sing")
-        .with_inner_size([760.0, 680.0])
-        .with_min_inner_size([620.0, 580.0]);
+        .with_inner_size([790.0, 640.0])
+        .with_min_inner_size([490.0, 500.0]);
     if let Some(icon) = load_icon().map(Arc::new) {
         viewport = viewport.with_icon(icon);
     }

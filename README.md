@@ -1,118 +1,64 @@
 # CSIT_ACPA-RS
 
-A Rust rewrite of the original Python V7 clipboard auto-typer. Press **F8** to type the clipboard into the currently focused field, character by character; press **F9** to stop immediately. If the clipboard has not changed, pressing F8 again resumes from the saved breakpoint.
+A Windows clipboard auto-typer built with Rust and egui. Start with **F8** and stop with **F9**. It sends Unicode keystrokes to the foreground window and can resume interrupted input. The native window keeps its original title, `CSIT_ACPA-RS V7 - by 楼sing`.
 
-The window title is intentionally preserved as `CSIT_ACPA-RS V7 - by 楼sing`. All other interface and runtime log text is English.
+## Using the workbench
 
-## Features
+1. Copy the text and focus its destination. Press **F8** to begin immediately with the current speed.
+2. To start from the **Typing** page, click **Start / resume** and focus the destination during the **three-second countdown**. **Cancel** or the registered stop shortcut cancels the countdown.
+3. Press **F9** to pause. Return to the same window with the same clipboard text and press **F8** to continue. To type the whole text again or use a different destination for a saved breakpoint, choose **Start over**.
+4. Open **Settings** to change the typing interval, shortcut pair, color theme, or always-on-top setting. The default interval is 50 ms per character. Settings apply to the current app instance.
 
-| Feature | Status | Notes |
-|---|---|---|
-| F8 start or resume | Done | Global hotkey; starts the typing worker directly |
-| F9 immediate abort | Done | Generation token plus Condvar wakes the worker immediately |
-| Background hotkeys | Done | F8/F9 remain active when the window is unfocused, occluded, or not on top |
-| Clickable UI controls | Done | Start/Resume and Stop buttons mirror F8/F9 |
-| Breakpoint resume | Done | The unmodified clipboard resumes from the saved character index |
-| Mixed-language and Emoji input | Done | `SendInput` with `KEYEVENTF_UNICODE`; supplementary-plane characters use UTF-16 surrogate pairs |
-| IME-independent | Done | Injection bypasses keyboard layouts and IME state |
-| Adjustable speed | Done | 0.01–0.30 seconds per character; default 0.05 |
-| Live progress | Done | Character count, percentage, and progress bar |
-| Activity log | Done | Timestamped, capped at 1,000 entries, with automatic scrolling |
-| Always-on-top toggle | Done | Enabled by default and independently of background hotkeys |
-| Light/dark themes | Done | Light is the default theme |
-| Result states | Done | Ready, Typing, Completed, Empty clipboard, Stopped, Error |
-| Safe failed-character logging | Done | Logs the Unicode code point instead of the original character |
-| Hotkey initialization fallback | Done | If global hotkeys cannot be initialized, the UI buttons still work |
+The shortcut controls show whether registration succeeded. If another application has reserved a key, release it and retry, or choose F6/F7 or F10/F11. When the stop key is unavailable, the workbench disables global start. The session buttons remain available.
 
-## Build and run
+## Desktop interface
 
-```bash
-cargo build --release
-# Output: target/release/csit-acpa.exe
+The **Typing** page shows session feedback, available shortcuts, and an expandable activity log. The **Settings** page groups typing speed, global shortcuts, and appearance. Both pages share the Fluent-inspired theme and follow the Windows animation preference at launch. [View the running Windows app](design/fluent-workbench.jpg).
+
+### Earlier concepts
+
+The three ImageGen briefs share a near-square Windows desktop layout for CSIT ACPA with English labels, F8/F9 actions, a typing interval, progress, appearance controls and an activity log.
+
+| Concept | ImageGen brief |
+|---|---|
+| [Teal workbench](design/ui-concepts/01-teal-workbench.png) | Warm ivory desktop window with a wide deep-teal status card, a horizontal progress bar and prominent keyboard controls |
+| [Night console](design/ui-concepts/02-night-console.png) | Charcoal console with lime accents, an oversized paused state, segmented progress and a dedicated shortcut column |
+| [Lilac studio](design/ui-concepts/03-lilac-studio.png) | Light lilac split layout with a circular progress dial, a compact control panel and a timeline for activity |
+
+## Input and recovery
+
+- A session captures one external foreground window and checks its window handle and process before each character. Switching to another window pauses the session. The check is at window level. Moving the caret, switching browser tabs or changing controls in the same window can still redirect text. Windows can also change focus between a check and a call to `SendInput`.
+- The worker reads the clipboard once, normalizes CRLF and CR line endings, sends supplementary Unicode characters as UTF-16 surrogate pairs, and sends newlines and tabs as actual **Enter** and **Tab** keys. In terminals, newlines can execute commands.
+- Progress counts characters whose entire keyboard-event batch Windows accepted. The receiving application controls what appears in its document.
+- The first failed send stops the session. If Windows accepted only part of a character's event batch, clear this run's output or focus a fresh field before choosing **Start over**. Windows integrity restrictions can block injection into an elevated application.
+- Breakpoints are kept in process memory and matched using a text fingerprint and the target window. Failure logs record diagnostic information without recording the failed character or its Unicode code point. Local software that monitors the keyboard can still observe injected input.
+
+## Build and check
+
+Use stable Rust with the Windows MSVC toolchain and Visual Studio C++ Build Tools.
+
+```powershell
+cargo build --locked --release
+.\target\release\csit-acpa.exe
 ```
 
-Debug builds include hotkey-event messages in the activity log:
-
-```bash
-cargo build
-target/debug/csit-acpa.exe
-```
-
-Quality checks used for handoff:
-
-```bash
+```powershell
 cargo fmt --check
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo build --release
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-## Usage
+The Windows CI workflow runs these checks and builds the release executable. Unit tests use simulated input for typing scenarios.
 
-1. Copy the text to type.
-2. Focus the destination input field, such as a browser text area or editor.
-3. Press **F8**, or choose **Start / Resume**.
-4. Press **F9**, or choose **Stop Typing**, to stop immediately.
-5. If the clipboard is unchanged, press F8 again to resume from the breakpoint.
+## Source
 
-The target application must have focus. Typing is injected through the Windows keyboard-event stream and does not depend on paste support.
-
-## Project layout
-
-```text
-Cargo.toml          # eframe/egui, global-hotkey, arboard, windows, image, chrono
-src/main.rs         # Window title, icon, initial size, native application entry
-src/engine.rs       # SendInput Unicode injection, interruption, resume, and events
-src/gui.rs          # English workbench UI, hotkey listener, theme, and controls
-assets/app_icon.ico # Embedded application icon
-SECURITY_AUDIT.md   # Historical security audit and remediation record
-```
-
-## Architecture
-
-### Input engine
-
-`engine.rs` contains the pure input logic:
-
-- `BUSY` is an `AtomicBool` acquired with `swap`, so duplicate F8 presses are rejected synchronously without a status flicker.
-- Every typing session receives a monotonically increasing generation token. F9 increments the generation under the sleep mutex, making abort and session acquisition mutually exclusive.
-- An abort wakes a sleeping worker immediately through a `Condvar`; a changed generation means the current worker must stop.
-- The worker snapshots the clipboard once per session, normalizes line endings, and stores `(text, next_index)` when interrupted.
-- Unicode characters are injected with `KEYEVENTF_UNICODE`. Supplementary-plane characters are encoded as UTF-16 surrogate pairs.
-- Newlines and tabs are sent as real Return and Tab key events.
-- A `catch_unwind` guard guarantees that a worker panic cannot leave the application permanently busy.
-- Lock poisoning is tolerated because the protected values contain no invariant that must be rolled back.
-- `EngineEvent::Started` is queued before the worker is spawned so very short sessions cannot reverse the status order.
-
-### GUI and hotkeys
-
-`gui.rs` owns the interface:
-
-- The `global-hotkey` listener receives F8/F9 and directly starts or aborts the engine.
-- This is the important behavior fix: hotkey execution no longer waits for an egui frame when the window is in the background or not on top.
-- The engine reports `Started`, `Log`, `Progress`, and `Done` through an `mpsc` channel; the egui update loop only reflects those events in the interface.
-- The current speed is shared atomically with the hotkey thread, so an adjusted slider is used immediately by the next F8 press.
-- Idle drawing is event-driven. During typing, a 50 ms repaint drives the status pulse.
-- The title preserves the original attribution. The header and all labels, messages, and logs are English.
-
-### Fonts
-
-Segoe UI is loaded as the primary proportional font. A Windows system Chinese font is added as fallback so mixed Chinese and English clipboard text remains legible even though the UI itself is English.
-
-## Known limitations
-
-- Windows only: the core path depends on `user32.SendInput`.
-- F8 and F9 are system-wide hotkeys and are consumed by this application.
-- Long text takes `characters × speed` seconds.
-- Applications with administrator privileges can reject injected input through UIPI; those failures are reported as errors without silently injecting partial text.
-- Global hotkeys cannot be received by every restricted or virtualized environment; the UI buttons are the fallback.
-
-## Security notes
-
-- **Do not press F8 while a terminal has focus.** Lines in the clipboard become real Enter events and may execute immediately as commands.
-- **Sensitive text behaves like manually typed text.** Anything injected into the keyboard-event stream can be observed by local keyboard-logging software.
-- **The clipboard is trusted unconditionally.** Any local process able to modify the clipboard can change what this application types.
-- Failed-character logging records Unicode code points rather than original glyphs, reducing accidental disclosure of copied secrets.
-- For administrator windows, UIPI normally rejects all injected characters, so the result is reported as an error rather than partially typed content.
-
-See [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for the detailed audit and prior remediation history.
+| Location | Purpose |
+|---|---|
+| [src/main.rs](src/main.rs) | Native application entry point, window and icon |
+| [src/engine.rs](src/engine.rs) | Input sessions, target checks, cancellation, resume and progress |
+| [src/engine/windows_input.rs](src/engine/windows_input.rs) | Windows clipboard, foreground-window queries and keyboard-event encoding |
+| [src/gui.rs](src/gui.rs) | Typing and Settings views, session controls and feedback |
+| [src/gui/theme.rs](src/gui/theme.rs) | Light and dark palettes, typography, spacing, focus and reusable widgets |
+| [src/gui/hotkeys.rs](src/gui/hotkeys.rs) | Global shortcut presets, registration and listener lifetime |
+| [Cargo.toml](Cargo.toml) | Dependencies and release build settings |
+| [SECURITY_AUDIT.md](SECURITY_AUDIT.md) | Historical review of the original v7 implementation |
